@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import smtplib
+import ssl
 import threading
 import time
 import uuid
@@ -27,6 +28,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from email.header import Header
 from email.mime.text import MIMEText
+from email.utils import formatdate, make_msgid
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,6 +67,8 @@ SMTP_PASSWORD_ENV = "NEU_WATCHER_SMTP_PASSWORD"
 USERNAME_ENV = "NEU_WATCHER_USERNAME"
 PASSWORD_ENV = "NEU_WATCHER_PASSWORD"
 REQUEST_TIMEOUT_SECONDS = 15
+QR_FLOW_TTL_SECONDS = 3 * 60
+EXCEPTION_EMAIL_COOLDOWN_SECONDS = 6 * 60 * 60
 DATA_DIR = Path(__file__).resolve().parent / "data"
 QUERY_TIME_RANGE = (9, 21)
 QUERY_TIME_ZONE = timezone(timedelta(hours=8))
@@ -132,6 +136,14 @@ class SMSVerificationRequiredError(WatcherError):
     """WebVPN 账密认证触发了短信或设备二次验证。"""
 
 
+class CredentialRejectedError(WatcherError):
+    """统一认证明确拒绝了当前账号或密码。"""
+
+
+class FatalWatcherError(WatcherError):
+    """服务无法安全继续运行，需要发送通知后停止。"""
+
+
 class CASFormParser(HTMLParser):
     """提取统一认证表单中的隐藏字段和提交地址。"""
 
@@ -156,6 +168,12 @@ def iso_now() -> str:
 def atomic_json_write(path: Path, value: Dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def atomic_text_write(path: Path, value: str) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(value, encoding="ascii")
     os.replace(temporary, path)
 
 
@@ -291,6 +309,12 @@ class GradeWatcher:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self.use_webvpn = USE_WEBVPN
+        self.use_qr_login = USE_QR_LOGIN
+        self.stop_event = threading.Event()
+        self.stop_callback: Optional[Any] = None
+        self.fatal_error: Optional[str] = None
+        self.fatal_message_id: Optional[str] = None
         self.session = requests.Session()
         self.session.headers.update(DEFAULT_HEADERS)
         self._qr_flow: Optional[Dict[str, Any]] = None
@@ -298,7 +322,16 @@ class GradeWatcher:
         self.state_path = DATA_DIR / "state.json"
         self.session_path = DATA_DIR / "auth_session.enc"
         self.scores_path = DATA_DIR / "scores.json"
+        self.outbox_path = DATA_DIR / "email_outbox.enc"
         self.state = read_json(self.state_path, {"login_link": None, "awaiting_login": False})
+        self._email_outbox = self._load_email_outbox()
+        pending_fatal = next(
+            (item for item in self._email_outbox if item.get("kind") == "fatal_error"),
+            None,
+        )
+        if pending_fatal:
+            self.fatal_error = str(pending_fatal.get("fatal_reason") or "上次运行遇到致命错误")
+            self.fatal_message_id = str(pending_fatal["id"])
         self._restore_session()
 
     # ---------------------------- 加密的服务器端会话 ----------------------------
@@ -320,6 +353,210 @@ class GradeWatcher:
             }
             self._save_state()
 
+    # ------------------------------ 持久化邮件队列 ------------------------------
+    def _load_email_outbox(self) -> List[Dict[str, Any]]:
+        if not self.outbox_path.exists():
+            return []
+        try:
+            payload = json.loads(decrypt_bytes(self.outbox_path.read_text(encoding="ascii")))
+            return list(payload.get("messages", []))
+        except Exception as exc:
+            raise FatalWatcherError(f"邮件队列文件无法解密或已经损坏：{type(exc).__name__}") from exc
+
+    def _save_email_outbox(self) -> None:
+        payload = json.dumps({"messages": self._email_outbox}, ensure_ascii=False).encode("utf-8")
+        atomic_text_write(self.outbox_path, encrypt_bytes(payload))
+
+    def _queue_email(self, kind: str, subject: str, body: str, dedupe_key: str) -> str:
+        with self._lock:
+            existing = next(
+                (item for item in self._email_outbox if item.get("dedupe_key") == dedupe_key),
+                None,
+            )
+            if existing:
+                return str(existing["id"])
+            message_id = str(uuid.uuid4())
+            self._email_outbox.append(
+                {
+                    "id": message_id,
+                    "kind": kind,
+                    "dedupe_key": dedupe_key,
+                    "subject": subject,
+                    "body": body,
+                    "status": "pending",
+                    "attempts": 0,
+                    "created_at": iso_now(),
+                }
+            )
+            self._save_email_outbox()
+            return message_id
+
+    def _flush_email_outbox(self) -> bool:
+        with self._lock:
+            priorities = {
+                "fatal_error": 0,
+                "login_link": 1,
+                "password_failure": 1,
+                "runtime_exception": 2,
+                "score_update": 3,
+                "score_initial": 3,
+            }
+            ordered_messages = sorted(
+                self._email_outbox,
+                key=lambda item: (
+                    priorities.get(str(item.get("kind")), 4),
+                    str(item.get("created_at", "")),
+                ),
+            )
+            for item in ordered_messages:
+                if item.get("status") == "sent":
+                    continue
+                try:
+                    send_email(str(item["subject"]), str(item["body"]))
+                except Exception as exc:
+                    item["attempts"] = int(item.get("attempts", 0)) + 1
+                    item["last_error_type"] = type(exc).__name__
+                    item["last_attempt_at"] = iso_now()
+                    self._save_email_outbox()
+                    self._set_runtime_status(
+                        "email_delivery_failed",
+                        "邮件发送失败，程序将在下一个检查周期重试",
+                        {"kind": item.get("kind"), "error_type": type(exc).__name__},
+                    )
+                    return False
+                item["status"] = "sent"
+                item["sent_at"] = iso_now()
+                item.pop("last_error_type", None)
+                self._save_email_outbox()
+            return True
+
+    def _remove_email(self, message_id: str) -> None:
+        with self._lock:
+            original_count = len(self._email_outbox)
+            self._email_outbox = [
+                item
+                for item in self._email_outbox
+                if not (item.get("id") == message_id and item.get("status") == "sent")
+            ]
+            if len(self._email_outbox) != original_count:
+                self._save_email_outbox()
+
+    def _email_was_sent(self, message_id: str) -> bool:
+        with self._lock:
+            return any(
+                item.get("id") == message_id and item.get("status") == "sent"
+                for item in self._email_outbox
+            )
+
+    def _cleanup_sent_score_emails(self) -> None:
+        with self._lock:
+            self._email_outbox = [
+                item
+                for item in self._email_outbox
+                if not (str(item.get("kind", "")).startswith("score_") and item.get("status") == "sent")
+            ]
+            self._save_email_outbox()
+
+    def process_email_outbox(self) -> None:
+        self._flush_email_outbox()
+        with self._lock:
+            sent_initial_snapshot = any(
+                item.get("status") == "sent" and item.get("kind") == "score_initial"
+                for item in self._email_outbox
+            )
+            sent_exceptions = [
+                item
+                for item in self._email_outbox
+                if item.get("status") == "sent"
+                and item.get("kind") == "runtime_exception"
+                and str(item.get("dedupe_key", "")).startswith("exception:")
+            ]
+            if sent_exceptions:
+                notifications = self.state.setdefault("exception_notifications", {})
+                for item in sent_exceptions:
+                    notifications[str(item["dedupe_key"]).partition(":")[2]] = time.time()
+                self._save_state()
+            if sent_initial_snapshot and not self.state.get("initial_snapshot_notified"):
+                self.state["initial_snapshot_notified"] = True
+                self._save_state()
+            removable = [
+                str(item["id"])
+                for item in self._email_outbox
+                if item.get("status") == "sent"
+            ]
+        for message_id in removable:
+            self._remove_email(message_id)
+
+    def notify_exception(self, context: str, error: Exception) -> None:
+        if isinstance(error, requests.RequestException):
+            safe_message = type(error).__name__
+        else:
+            safe_message = str(error) or type(error).__name__
+        fingerprint = hashlib.sha256(
+            f"{context}|{type(error).__name__}|{safe_message}".encode("utf-8")
+        ).hexdigest()
+        notifications = self.state.setdefault("exception_notifications", {})
+        last_sent_at = float(notifications.get(fingerprint, 0) or 0)
+        if time.time() - last_sent_at < EXCEPTION_EMAIL_COOLDOWN_SECONDS:
+            return
+        message_id = self._queue_email(
+            "runtime_exception",
+            "[NEU 成绩监控] 运行异常",
+            f"运行阶段：{context}\n"
+            f"异常类型：{type(error).__name__}\n"
+            f"异常信息：{safe_message}\n"
+            f"发生时间：{iso_now()}\n\n"
+            "程序会在后续周期继续尝试；若持续发生，请检查 state.json。",
+            f"exception:{fingerprint}",
+        )
+        self._flush_email_outbox()
+        if self._email_was_sent(message_id):
+            notifications[fingerprint] = time.time()
+            cutoff = time.time() - 30 * 24 * 60 * 60
+            self.state["exception_notifications"] = {
+                key: value
+                for key, value in notifications.items()
+                if float(value or 0) >= cutoff
+            }
+            self._save_state()
+            self._remove_email(message_id)
+
+    def request_fatal_stop(self, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        if self.fatal_error:
+            return
+        self.fatal_error = message
+        fingerprint = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        self.fatal_message_id = self._queue_email(
+            "fatal_error",
+            "[NEU 成绩监控] 服务已停止",
+            f"服务遇到无法自动恢复的错误：\n{message}\n\n"
+            f"运行模式：{'WebVPN' if self.use_webvpn else '直连'} + "
+            f"{'二维码' if self.use_qr_login else '账密'}\n"
+            f"发生时间：{iso_now()}\n\n"
+            "请修正配置或网络环境后重新启动脚本。",
+            f"fatal:{fingerprint}",
+        )
+        with self._lock:
+            for item in self._email_outbox:
+                if item.get("id") == self.fatal_message_id:
+                    item["fatal_reason"] = message
+                    break
+            self._save_email_outbox()
+        self._set_runtime_status("fatal_pending_email", message, details)
+        self.process_fatal_notification()
+
+    def process_fatal_notification(self) -> None:
+        if not self.fatal_error or not self.fatal_message_id:
+            return
+        self._flush_email_outbox()
+        if not self._email_was_sent(self.fatal_message_id):
+            return
+        self._remove_email(self.fatal_message_id)
+        self._set_runtime_status("fatal_stopped", self.fatal_error)
+        self.stop_event.set()
+        if self.stop_callback:
+            self.stop_callback()
+
     def _serialize_cookies(self) -> List[Dict[str, Any]]:
         return [
             {
@@ -330,7 +567,7 @@ class GradeWatcher:
         ]
 
     def _save_session(self) -> None:
-        document = {"saved_at": iso_now(), "access_mode": "webvpn" if USE_WEBVPN else "direct", "cookies": self._serialize_cookies()}
+        document = {"saved_at": iso_now(), "access_mode": "webvpn" if self.use_webvpn else "direct", "cookies": self._serialize_cookies()}
         temporary = self.session_path.with_suffix(self.session_path.suffix + ".tmp")
         temporary.write_text(encrypt_bytes(json.dumps(document).encode("utf-8")), encoding="ascii")
         os.replace(temporary, self.session_path)
@@ -340,7 +577,7 @@ class GradeWatcher:
             return
         try:
             document = json.loads(decrypt_bytes(self.session_path.read_text(encoding="ascii")))
-            if document.get("access_mode") != ("webvpn" if USE_WEBVPN else "direct"):
+            if document.get("access_mode") != ("webvpn" if self.use_webvpn else "direct"):
                 return
             for item in document.get("cookies", []):
                 self.session.cookies.set_cookie(create_cookie(**item))
@@ -372,13 +609,17 @@ class GradeWatcher:
 
     def _send_login_link_email(self, token: str) -> None:
         login_url = f"{PUBLIC_BASE_URL.rstrip('/')}/login/{token}"
-        send_email(
+        message_id = self._queue_email(
+            "login_link",
             "[NEU 成绩监控] 请打开链接扫码恢复教务登录",
             "检测到教务会话未登录或已失效。\n\n"
             "请在浏览器中打开下面的登录页面，再使用微信扫描页面中的二维码：\n"
             f"{login_url}\n\n"
             "链接没有时间限制，只会在认证成功后失效。请不要转发此链接。",
+            f"login:{hashlib.sha256(token.encode('utf-8')).hexdigest()}",
         )
+        self._flush_email_outbox()
+        self._remove_email(message_id)
 
     def _issue_login_link(self, reason: str, resend: bool = False) -> None:
         if self._valid_login_link():
@@ -511,7 +752,7 @@ class GradeWatcher:
         return response
 
     def _password_login(self) -> Dict[str, str]:
-        if USE_WEBVPN:
+        if self.use_webvpn:
             page = self.session.get(WEBVPN_ENTRY_URL, timeout=REQUEST_TIMEOUT_SECONDS, allow_redirects=True)
             page.raise_for_status()
             if not (urlparse(page.url).hostname == "webvpn.neu.edu.cn" and "/tpass/login" in urlparse(page.url).path):
@@ -521,7 +762,7 @@ class GradeWatcher:
                 raise WatcherError("未能打开 WebVPN 统一认证账密页面")
             response = self._submit_password_form(page.url, page.text)
             if urlparse(response.url).hostname == "webvpn.neu.edu.cn" and "/tpass/login" in urlparse(response.url).path:
-                raise WatcherError(f"统一认证账密登录失败：{self._extract_login_error(response.text)}")
+                raise CredentialRejectedError(f"统一认证账密登录失败：{self._extract_login_error(response.text)}")
             self._sync_castgc_to_webvpn()
         else:
             login_url = f"{CAS_LOGIN_URL}?service={quote(JWXT_HOME_URL, safe='')}"
@@ -534,7 +775,7 @@ class GradeWatcher:
                 raise WatcherError("直连统一认证未能建立教务会话")
             response = self._submit_password_form(page.url, page.text)
             if urlparse(response.url).hostname == "pass.neu.edu.cn" and "/tpass/login" in urlparse(response.url).path:
-                raise WatcherError(f"统一认证账密登录失败：{self._extract_login_error(response.text)}")
+                raise CredentialRejectedError(f"统一认证账密登录失败：{self._extract_login_error(response.text)}")
 
         diagnostics: Dict[str, Any] = {}
         user = self._current_user(diagnostics)
@@ -547,22 +788,67 @@ class GradeWatcher:
         self._set_runtime_status(
             "password_login_failed",
             message,
-            {"error_type": type(error).__name__, "access_mode": "webvpn" if USE_WEBVPN else "direct"},
+            {"error_type": type(error).__name__, "access_mode": "webvpn" if self.use_webvpn else "direct"},
         )
         if self.state.get("password_failure_notified"):
             return
-        send_email(
+        message_id = self._queue_email(
+            "password_failure",
             "[NEU 成绩监控] 自动账密登录失败",
             f"成绩监控服务自动登录失败：{message}\n\n"
             "若服务器位于校外，WebVPN 可能要求短信二次验证，建议改用 WebVPN + 二维码模式。",
+            f"password-failure:{type(error).__name__}:{hashlib.sha256(message.encode('utf-8')).hexdigest()}",
         )
+        self._flush_email_outbox()
+        self._remove_email(message_id)
         self.state["password_failure_notified"] = True
         self._save_state()
 
+    def _activate_qr_fallback(self, error: WatcherError) -> None:
+        self.use_qr_login = True
+        self._clear_session()
+        self.state["password_failure_notified"] = True
+        self.state["fallback_reason"] = type(error).__name__
+        self._save_state()
+        self._issue_login_link(f"账密登录无法继续：{error}", resend=True)
+        self._set_runtime_status(
+            "fallback_qr",
+            "账密登录无法继续，已自动切换为二维码登录",
+            {
+                "reason": type(error).__name__,
+                "access_mode": "webvpn" if self.use_webvpn else "direct",
+            },
+        )
+
+    def _switch_to_webvpn_qr(self, error: Exception) -> None:
+        self.use_webvpn = True
+        self.use_qr_login = True
+        self._clear_session()
+        self.state["fallback_reason"] = type(error).__name__
+        self._save_state()
+        token = self._stored_login_token()
+        if token:
+            self._send_login_link_email(token)
+        self._set_runtime_status(
+            "fallback_webvpn",
+            "直连二维码登录未能建立会话，已切换 WebVPN；请重新打开邮件链接或刷新页面",
+            {"reason": type(error).__name__},
+        )
+
+    def handle_qr_failure(self, error: Exception) -> bool:
+        """返回 True 表示已经切换模式，可以重新生成二维码。"""
+        if not self.use_webvpn:
+            self._switch_to_webvpn_qr(error)
+            return True
+        self.request_fatal_stop(
+            f"WebVPN 二维码登录仍然失败：{type(error).__name__}",
+            {"error_type": type(error).__name__},
+        )
+        return False
+
     # -------------------------- CAS 微信认证与会话建立 --------------------------
-    @staticmethod
-    def _service_url() -> str:
-        return WEBVPN_ENTRY_URL if USE_WEBVPN else JWXT_HOME_URL
+    def _service_url(self) -> str:
+        return WEBVPN_ENTRY_URL if self.use_webvpn else JWXT_HOME_URL
 
     def start_qr(self, token: str) -> Dict[str, Any]:
         with self._lock:
@@ -580,6 +866,7 @@ class GradeWatcher:
             self._qr_flow = {
                 "uuid": qr_uuid,
                 "login_page_url": response.url,
+                "expires_at": time.time() + QR_FLOW_TTL_SECONDS,
             }
             self._set_runtime_status(
                 "qr_started",
@@ -591,27 +878,38 @@ class GradeWatcher:
     def _public_qr_flow(self) -> Dict[str, Any]:
         assert self._qr_flow is not None
         content = f"{CAS_BASE_URL}/qyQrLogin?uuid={self._qr_flow['uuid']}&service={self._service_url()}"
-        return {"qr_content": content}
+        return {"qr_content": content, "expires_in": QR_FLOW_TTL_SECONDS}
 
     def begin_link_login(self, token: str) -> None:
         """微信打开跳转链接期间，在服务器会话中轮询 CAS 认证结果。"""
-        if self._link_login_thread and self._link_login_thread.is_alive():
-            return
+        with self._lock:
+            if not self._qr_flow:
+                raise WatcherError("二维码流程尚未创建")
+            flow_uuid = str(self._qr_flow["uuid"])
 
         def wait_for_completion() -> None:
-            while self._token_is_valid(token):
+            consecutive_request_failures = 0
+            while self._token_is_valid(token) and not self.stop_event.is_set():
                 try:
-                    status = self.qr_status(token).get("status")
+                    status = self.qr_status(token, expected_uuid=flow_uuid).get("status")
                 except WatcherError as exc:
-                    self._set_runtime_status("qr_failed", str(exc))
+                    self._set_runtime_status("qr_failed", str(exc), {"error_type": type(exc).__name__})
+                    self.handle_qr_failure(exc)
                     return
                 except requests.RequestException as exc:
+                    consecutive_request_failures += 1
+                    if consecutive_request_failures >= 3:
+                        self.handle_qr_failure(exc)
+                        return
                     self._set_runtime_status(
                         "qr_poll_retry",
                         "统一认证状态查询暂时失败，程序将在三秒后重试",
-                        {"error_type": type(exc).__name__},
+                        {
+                            "error_type": type(exc).__name__,
+                            "attempt": consecutive_request_failures,
+                        },
                     )
-                    time.sleep(3)
+                    self.stop_event.wait(3)
                     continue
                 except Exception as exc:
                     self._set_runtime_status(
@@ -619,21 +917,36 @@ class GradeWatcher:
                         "统一认证处理发生程序异常",
                         {"error_type": type(exc).__name__},
                     )
+                    self.notify_exception("二维码登录轮询", exc)
+                    self.request_fatal_stop(
+                        f"二维码登录处理发生内部异常：{type(exc).__name__}",
+                        {"error_type": type(exc).__name__},
+                    )
                     return
-                if status in {"authenticated", "error"}:
+                consecutive_request_failures = 0
+                if status in {"authenticated", "error", "expired", "fallback_webvpn", "superseded"}:
                     return
-                time.sleep(3)
+                self.stop_event.wait(3)
 
         self._link_login_thread = threading.Thread(target=wait_for_completion, name="webvpn-link-login", daemon=True)
         self._link_login_thread.start()
 
-    def qr_status(self, token: str) -> Dict[str, Any]:
+    def qr_status(self, token: str, expected_uuid: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
             if not self._token_is_valid(token):
                 return {"status": "expired", "message": "登录链接已失效"}
             flow = self._qr_flow
             if not flow:
                 return {"status": "not_started"}
+            if expected_uuid and str(flow.get("uuid")) != expected_uuid:
+                return {"status": "superseded"}
+            if time.time() >= float(flow["expires_at"]):
+                self._qr_flow = None
+                self._set_runtime_status(
+                    "qr_expired",
+                    "本次二维码已超过三分钟，请刷新页面重新生成",
+                )
+                return {"status": "expired", "message": "本次二维码已失效，请刷新页面重新生成"}
 
             status_url = f"{CAS_QR_STATUS_URL}?{urlencode({'random': time.time(), 'uuid': flow['uuid']})}"
             response = self.session.get(
@@ -676,7 +989,7 @@ class GradeWatcher:
                     "cookie_names": sorted({cookie.name for cookie in self.session.cookies}),
                 }
             }
-            if USE_WEBVPN:
+            if self.use_webvpn:
                 diagnostics["cookie_bridge"] = self._sync_castgc_to_webvpn()
             user = self._current_user(diagnostics)
             if not user:
@@ -687,6 +1000,12 @@ class GradeWatcher:
                 )
                 self._clear_session()
                 self._qr_flow = None
+                failure = WatcherError("统一认证完成但未能建立教务系统会话")
+                if self.handle_qr_failure(failure):
+                    return {
+                        "status": "fallback_webvpn",
+                        "message": "直连登录失败，已切换 WebVPN，请刷新页面重新生成二维码",
+                    }
                 return {"status": "error", "message": "扫码完成，但未能建立教务系统会话"}
 
             self._save_session()
@@ -738,13 +1057,13 @@ class GradeWatcher:
         headers = dict(AJAX_HEADERS) if use_ajax_headers else {}
         headers.update(kwargs.pop("headers", {}))
         timeout = kwargs.pop("timeout", REQUEST_TIMEOUT_SECONDS)
-        target_url = convert_to_webvpn(url) if USE_WEBVPN else url
+        target_url = convert_to_webvpn(url) if self.use_webvpn else url
         response = self.session.request(method, target_url, headers=headers, timeout=timeout, allow_redirects=True, **kwargs)
         response.raise_for_status()
         if is_login_url(response.url):
             if handle_session_expiry:
                 self._clear_session()
-                if USE_QR_LOGIN:
+                if self.use_qr_login:
                     self._issue_login_link("查询期间登录失效")
                 else:
                     self._set_runtime_status("session_expired", "教务会话已失效，准备自动使用账密重新登录")
@@ -804,12 +1123,12 @@ class GradeWatcher:
 
     def ensure_logged_in(self, force_check: bool = False, resend_link: bool = False) -> bool:
         with self._lock:
-            if USE_QR_LOGIN and not force_check and self.state.get("awaiting_login") and self._valid_login_link():
+            if self.use_qr_login and not force_check and self.state.get("awaiting_login") and self._valid_login_link():
                 return False
             user = self._current_user()
             if user:
                 self._save_session()
-                if not USE_QR_LOGIN and self._valid_login_link():
+                if not self.use_qr_login and self._valid_login_link():
                     self._invalidate_login_link()
                 elif self.state.get("awaiting_login"):
                     self.state["awaiting_login"] = False
@@ -824,7 +1143,7 @@ class GradeWatcher:
                 )
                 return True
             self._clear_session()
-            if USE_QR_LOGIN:
+            if self.use_qr_login:
                 self._issue_login_link("会话失效", resend=resend_link)
                 self._set_runtime_status("awaiting_login", "教务会话无效，等待用户打开邮件中的登录恢复链接")
                 return False
@@ -840,9 +1159,12 @@ class GradeWatcher:
                 self._set_runtime_status(
                     "authenticated",
                     "账密自动登录成功，教务系统会话已保存",
-                    {"user_id": user.get("user_id", ""), "access_mode": "webvpn" if USE_WEBVPN else "direct"},
+                    {"user_id": user.get("user_id", ""), "access_mode": "webvpn" if self.use_webvpn else "direct"},
                 )
                 return True
+            except (CredentialRejectedError, SMSVerificationRequiredError) as exc:
+                self._activate_qr_fallback(exc)
+                return False
             except (WatcherError, requests.RequestException) as exc:
                 error = exc if isinstance(exc, WatcherError) else WatcherError(f"自动登录网络请求失败：{type(exc).__name__}")
                 self._notify_password_login_failure(error)
@@ -931,7 +1253,7 @@ class GradeWatcher:
             try:
                 courses, new_gpa = self._fetch_scores()
             except SessionExpiredError:
-                if not USE_QR_LOGIN:
+                if not self.use_qr_login:
                     self.ensure_logged_in(force_check=True)
                 return
             except (requests.RequestException, ValueError, KeyError) as exc:
@@ -940,9 +1262,11 @@ class GradeWatcher:
                     "主成绩同步失败，程序将在下一个检查周期重试",
                     {"error_type": type(exc).__name__},
                 )
+                self.notify_exception("主成绩同步", exc)
                 return
             except WatcherError as exc:
                 self._set_runtime_status("grade_sync_failed", str(exc))
+                self.notify_exception("主成绩同步", exc)
                 return
 
             previous = read_json(self.scores_path, {})
@@ -950,7 +1274,7 @@ class GradeWatcher:
             try:
                 pending = self._fetch_pending_courses()
             except SessionExpiredError:
-                if USE_QR_LOGIN:
+                if self.use_qr_login:
                     self._set_runtime_status("grade_sync_failed", "查询培养计划时登录失效，等待重新登录")
                 else:
                     self.ensure_logged_in(force_check=True)
@@ -958,12 +1282,42 @@ class GradeWatcher:
             except (WatcherError, requests.RequestException, ValueError, KeyError) as exc:
                 pending = list(previous.get("pending_courses", []))
                 pending_warning = type(exc).__name__
+                self.notify_exception("培养计划同步", exc)
 
             old_courses = {item["key"]: item for item in previous.get("courses", [])}
             new_courses = {course.key: {"key": course.key, **asdict(course)} for course in courses}
             additions = [new_courses[key] for key in new_courses.keys() - old_courses.keys()]
             changes = [new_courses[key] for key in new_courses.keys() & old_courses.keys() if self._course_changed(old_courses[key], new_courses[key])]
-            snapshot = {"updated_at": iso_now(), "overall_gpa": new_gpa, "courses": list(new_courses.values()), "pending_courses": pending}
+            snapshot_content = {
+                "overall_gpa": new_gpa,
+                "courses": list(new_courses.values()),
+                "pending_courses": pending,
+            }
+            snapshot = {"updated_at": iso_now(), **snapshot_content}
+
+            if "initial_snapshot_notified" not in self.state:
+                self.state["initial_snapshot_notified"] = bool(previous)
+                self._save_state()
+
+            message_id: Optional[str] = None
+            snapshot_hash = hashlib.sha256(
+                json.dumps(snapshot_content, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            if not self.state.get("initial_snapshot_notified"):
+                message_id = self._queue_email(
+                    "score_initial",
+                    "[NEU 成绩监控] 首次成绩同步完成",
+                    self._initial_snapshot_email(new_gpa, list(new_courses.values()), pending),
+                    f"score-initial:{snapshot_hash}",
+                )
+            elif additions or changes:
+                message_id = self._queue_email(
+                    "score_update",
+                    "[NEU 成绩监控] 检测到成绩更新",
+                    self._grade_email(previous.get("overall_gpa"), new_gpa, additions, changes, pending),
+                    f"score-update:{snapshot_hash}",
+                )
+
             atomic_json_write(self.scores_path, snapshot)
             self._set_runtime_status(
                 "monitoring",
@@ -977,20 +1331,24 @@ class GradeWatcher:
                 },
             )
 
-            if "initial_snapshot_notified" not in self.state:
-                self.state["initial_snapshot_notified"] = bool(previous)
-                self._save_state()
-            if not self.state.get("initial_snapshot_notified"):
-                send_email(
-                    "[NEU 成绩监控] 首次成绩同步完成",
-                    self._initial_snapshot_email(new_gpa, list(new_courses.values()), pending),
-                )
-                self.state["initial_snapshot_notified"] = True
-                self._save_state()
+            self._flush_email_outbox()
+            message_sent = bool(message_id and self._email_was_sent(message_id))
+            if message_id and message_sent:
+                if not self.state.get("initial_snapshot_notified"):
+                    self.state["initial_snapshot_notified"] = True
+                    self._save_state()
+                self._remove_email(message_id)
+            self._cleanup_sent_score_emails()
+
             if not previous:
                 return
-            if additions or changes:
-                send_email("[NEU 成绩监控] 检测到成绩更新", self._grade_email(previous.get("overall_gpa"), new_gpa, additions, changes, pending))
+            if not additions and not changes:
+                return
+            if message_id and not message_sent:
+                self._set_runtime_status(
+                    "email_delivery_failed",
+                    "成绩已经保存，但更新邮件尚未发送成功，程序将自动重试",
+                )
 
     @staticmethod
     def _course_changed(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
@@ -1042,76 +1400,312 @@ def send_email(subject: str, body: str) -> None:
     message["Subject"] = Header(subject, "utf-8")
     message["From"] = SMTP_CONFIG["from"]
     message["To"] = SMTP_CONFIG["to"]
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid(domain=str(SMTP_CONFIG["from"]).partition("@")[2] or None)
+    tls_context = ssl.create_default_context()
     if SMTP_CONFIG["use_ssl"]:
-        with smtplib.SMTP_SSL(SMTP_CONFIG["host"], SMTP_CONFIG["port"], timeout=20) as client:
+        with smtplib.SMTP_SSL(
+            SMTP_CONFIG["host"],
+            SMTP_CONFIG["port"],
+            timeout=20,
+            context=tls_context,
+        ) as client:
+            client.ehlo()
             client.login(SMTP_CONFIG["username"], password)
             client.sendmail(SMTP_CONFIG["from"], [SMTP_CONFIG["to"]], message.as_string())
     else:
         with smtplib.SMTP(SMTP_CONFIG["host"], SMTP_CONFIG["port"], timeout=20) as client:
-            client.starttls()
+            client.ehlo()
+            client.starttls(context=tls_context)
+            client.ehlo()
             client.login(SMTP_CONFIG["username"], password)
             client.sendmail(SMTP_CONFIG["from"], [SMTP_CONFIG["to"]], message.as_string())
 
 
-def render_qr_login_page(token: str, qr_content: str) -> bytes:
+def render_qr_login_page(token: str, qr_content: str, expires_in: int) -> bytes:
     """生成只驻留在内存中的二维码登录页面。"""
     status_url = f"/login/{quote(token, safe='')}/status"
     image_uri = qr_code_data_uri(qr_content)
+    status_url_json = json.dumps(status_url, ensure_ascii=False)
+    safe_image_uri = html.escape(image_uri, quote=True)
     page = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#eef3f8">
   <title>NEU 成绩监控登录</title>
   <style>
+    :root {{ color-scheme: light; font-family: Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }}
     * {{ box-sizing: border-box; }}
-    body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; color: #102a43; background: #edf2f7; }}
-    main {{ width: min(420px,100%); padding: 30px 28px 26px; border: 1px solid #d9e2ec; border-radius: 22px; background: #fff; box-shadow: 0 18px 50px rgba(16,42,67,.14); text-align: center; }}
-    .mark {{ width: 48px; height: 48px; margin: 0 auto 14px; display: grid; place-items: center; border-radius: 15px; color: #fff; background: linear-gradient(135deg,#1677ff,#0b4db8); font-weight: 800; }}
-    h1 {{ margin: 0; font-size: 23px; }}
-    .hint {{ margin: 10px 0 20px; color: #627d98; font-size: 14px; line-height: 1.65; }}
-    .qr {{ width: min(270px,80vw); margin: auto; padding: 12px; border: 1px solid #d9e2ec; border-radius: 18px; background: #fff; }}
-    .qr img {{ display: block; width: 100%; height: auto; }}
-    #status {{ min-height: 24px; margin: 18px 0 0; color: #486581; font-size: 14px; }}
-    button {{ margin-top: 14px; padding: 9px 16px; border: 0; border-radius: 10px; color: #fff; background: #1677ff; cursor: pointer; }}
-    small {{ display: block; margin-top: 18px; color: #9fb3c8; line-height: 1.5; }}
+    [hidden] {{ display: none !important; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: max(14px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+      color: #102a43;
+      background:
+        radial-gradient(circle at 15% 12%, rgba(22,119,255,.11), transparent 30rem),
+        radial-gradient(circle at 88% 86%, rgba(49,130,206,.09), transparent 27rem),
+        #eef3f8;
+    }}
+    main {{
+      width: min(440px, 100%);
+      padding: clamp(20px, 4vw, 30px);
+      overflow: hidden;
+      border: 1px solid rgba(190,205,220,.9);
+      border-radius: 24px;
+      background: rgba(255,255,255,.96);
+      box-shadow: 0 22px 60px rgba(36,59,83,.16), 0 2px 8px rgba(36,59,83,.05);
+      text-align: center;
+    }}
+    .brand {{ display: flex; align-items: center; justify-content: center; gap: 11px; margin-bottom: 16px; }}
+    .mark {{
+      width: 44px;
+      height: 44px;
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      border-radius: 14px;
+      color: #fff;
+      background: linear-gradient(145deg,#2584ff,#0752be);
+      box-shadow: 0 8px 18px rgba(22,119,255,.25);
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: .04em;
+    }}
+    .brand-text {{ text-align: left; }}
+    .eyebrow {{ margin: 0 0 2px; color: #1677ff; font-size: 11px; font-weight: 750; letter-spacing: .12em; }}
+    h1 {{ margin: 0; color: #102a43; font-size: clamp(21px, 5vw, 25px); line-height: 1.25; }}
+    .hint {{ margin: 0 auto 16px; max-width: 340px; color: #627d98; font-size: 14px; line-height: 1.6; }}
+    .qr-wrap {{
+      position: relative;
+      width: min(236px, calc(100vw - 92px), 36dvh);
+      min-width: 176px;
+      margin: 0 auto;
+      padding: 10px;
+      border: 1px solid #d8e3ee;
+      border-radius: 20px;
+      background: #fff;
+      box-shadow: 0 8px 26px rgba(50,80,110,.09);
+      transition: border-color .25s, box-shadow .25s, opacity .25s;
+    }}
+    .qr-wrap img {{ display: block; width: 100%; height: auto; border-radius: 10px; }}
+    .qr-wrap.success {{ border-color: #8ed2a6; box-shadow: 0 8px 28px rgba(22,128,60,.13); opacity: .68; }}
+    .countdown {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 11px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      color: #486581;
+      background: #f2f6fa;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .countdown::before {{ content: ""; width: 6px; height: 6px; border-radius: 50%; background: #1677ff; box-shadow: 0 0 0 4px rgba(22,119,255,.1); }}
+    .status-box {{
+      min-height: 58px;
+      margin-top: 12px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      border-radius: 14px;
+      color: #486581;
+      background: #f7f9fc;
+      font-size: 14px;
+      line-height: 1.45;
+    }}
+    .status-icon {{
+      width: 16px;
+      height: 16px;
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      border: 2px solid #a9bdd0;
+      border-top-color: #1677ff;
+      border-radius: 50%;
+      color: transparent;
+      font-size: 12px;
+      font-weight: 800;
+      animation: spin .9s linear infinite;
+    }}
+    main[data-state="success"] .status-box {{ color: #126b38; background: #edf9f1; }}
+    main[data-state="success"] .status-icon {{ border: 0; color: #16803c; animation: none; }}
+    main[data-state="warning"] .status-box {{ color: #8a5700; background: #fff8e8; }}
+    main[data-state="warning"] .status-icon,
+    main[data-state="error"] .status-icon {{ border: 0; color: currentColor; animation: none; }}
+    main[data-state="error"] .status-box {{ color: #b42318; background: #fff1f0; }}
+    .actions {{ margin-top: 12px; }}
+    button {{
+      width: 100%;
+      min-height: 42px;
+      padding: 10px 16px;
+      border: 0;
+      border-radius: 12px;
+      color: #fff;
+      background: linear-gradient(135deg,#1677ff,#0958c9);
+      box-shadow: 0 8px 18px rgba(22,119,255,.2);
+      font: inherit;
+      font-weight: 650;
+      cursor: pointer;
+    }}
+    button:active {{ transform: translateY(1px); }}
+    .privacy {{ margin: 4px 0 0; color: #8aa0b5; font-size: 12px; line-height: 1.5; }}
+    @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+    @media (max-height: 640px) {{
+      main {{ padding-top: 17px; padding-bottom: 17px; border-radius: 20px; }}
+      .brand {{ margin-bottom: 10px; }}
+      .mark {{ width: 38px; height: 38px; border-radius: 12px; }}
+      .hint {{ margin-bottom: 11px; line-height: 1.45; }}
+      .qr-wrap {{ width: min(210px, calc(100vw - 92px), 33dvh); min-width: 158px; padding: 8px; }}
+      .status-box {{ min-height: 48px; margin-top: 9px; padding: 8px 10px; }}
+      .actions {{ margin-top: 8px; }}
+    }}
+    @media (max-width: 360px) {{
+      main {{ padding-left: 17px; padding-right: 17px; border-radius: 19px; }}
+      .brand {{ justify-content: flex-start; }}
+      .hint {{ text-align: left; }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      *, *::before, *::after {{ animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; }}
+    }}
   </style>
 </head>
 <body>
-  <main>
-    <div class="mark">NEU</div>
-    <h1>微信扫码恢复登录</h1>
-    <p class="hint">请使用微信扫描下方二维码，并在学校统一认证页面确认登录。</p>
-    <div class="qr"><img src="{image_uri}" alt="学校统一认证二维码"></div>
-    <div id="status">等待微信扫码确认…</div>
-    <button type="button" onclick="location.reload()">刷新二维码</button>
-    <small>二维码只用于东北大学统一认证；本站不接收统一认证密码。</small>
+  <main id="card" data-state="pending">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">NEU</div>
+      <div class="brand-text">
+        <p class="eyebrow">GRADE WATCHER</p>
+        <h1>恢复教务系统登录</h1>
+      </div>
+    </div>
+    <p class="hint">使用微信扫描下方二维码，并在东北大学统一认证页面确认登录。</p>
+    <div id="qr" class="qr-wrap"><img src="{safe_image_uri}" alt="东北大学统一认证二维码"></div>
+    <div id="countdown" class="countdown" aria-live="polite">本次认证剩余 03:00</div>
+    <div class="status-box" role="status" aria-live="polite">
+      <span id="statusIcon" class="status-icon" aria-hidden="true"></span>
+      <span id="status">等待微信扫码确认…</span>
+    </div>
+    <div id="actions" class="actions" hidden>
+      <button id="refreshButton" type="button" onclick="location.reload()" hidden>重新生成二维码</button>
+    </div>
+    <p class="privacy">登录凭证仅加密保存在当前服务器；本页面不接收统一认证密码。</p>
   </main>
   <script>
+    const statusUrl = {status_url_json};
+    const expiresAt = Date.now() + {max(1, int(expires_in))} * 1000;
+    const card = document.getElementById('card');
+    const qrNode = document.getElementById('qr');
     const statusNode = document.getElementById('status');
+    const statusIcon = document.getElementById('statusIcon');
+    const countdownNode = document.getElementById('countdown');
+    const actionsNode = document.getElementById('actions');
+    const refreshButton = document.getElementById('refreshButton');
+    let stopped = false;
+
+    function setState(state, message) {{
+      card.dataset.state = state;
+      statusNode.textContent = message;
+      if (state === 'success') {{
+        statusIcon.textContent = '✓';
+        qrNode.classList.add('success');
+      }} else if (state === 'warning' || state === 'error') {{
+        statusIcon.textContent = '!';
+      }}
+    }}
+
+    function stopPolling(state, message, allowRefresh) {{
+      stopped = true;
+      setState(state, message);
+      countdownNode.hidden = state === 'success';
+      actionsNode.hidden = !allowRefresh;
+      refreshButton.hidden = !allowRefresh;
+    }}
+
+    function updateCountdown() {{
+      if (stopped) return;
+      const seconds = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      const minutesText = String(Math.floor(seconds / 60)).padStart(2, '0');
+      const secondsText = String(seconds % 60).padStart(2, '0');
+      countdownNode.textContent = `本次认证剩余 ${{minutesText}}:${{secondsText}}`;
+      if (seconds <= 0) {{
+        stopPolling('error', '本次二维码已失效，请重新生成后扫码。', true);
+      }}
+    }}
+
     async function poll() {{
+      if (stopped) return;
       try {{
-        const response = await fetch('{status_url}', {{cache: 'no-store'}});
+        const response = await fetch(statusUrl, {{
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: {{'Accept': 'application/json'}}
+        }});
         const data = await response.json();
-        statusNode.textContent = data.message || '等待微信扫码确认…';
         if (data.status === 'authenticated') {{
-          statusNode.style.color = '#16803c';
+          stopPolling('success', data.message || '登录成功，成绩监控已恢复。', false);
+          return;
+        }}
+        if (data.status === 'fallback_webvpn') {{
+          stopPolling('warning', data.message || '已切换 WebVPN，请重新生成二维码。', true);
           return;
         }}
         if (data.status === 'error' || data.status === 'expired') {{
-          statusNode.style.color = '#c53030';
+          stopPolling('error', data.message || '本次登录未完成，请重新生成二维码。', true);
           return;
         }}
+        setState('pending', data.message || '等待微信扫码确认…');
       }} catch (_) {{
-        statusNode.textContent = '暂时无法读取登录状态，正在重试…';
+        setState('warning', '暂时无法读取登录状态，正在重试…');
       }}
-      setTimeout(poll, 2500);
+      if (!stopped) setTimeout(poll, 2500);
     }}
+    updateCountdown();
+    setInterval(updateCountdown, 1000);
     setTimeout(poll, 1000);
   </script>
 </body>
 </html>"""
     return page.encode("utf-8")
+
+
+def render_login_failure_page(message: str) -> bytes:
+    """生成统一认证启动失败时的响应式错误页面。"""
+    safe_message = html.escape(message)
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>登录暂时不可用</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ margin:0; min-height:100vh; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:16px; color:#102a43; background:#eef3f8; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }}
+    main {{ width:min(420px,100%); padding:28px; border:1px solid #d8e3ee; border-radius:22px; background:#fff; box-shadow:0 20px 55px rgba(36,59,83,.15); text-align:center; }}
+    .icon {{ width:48px; height:48px; margin:0 auto 14px; display:grid; place-items:center; border-radius:15px; color:#b42318; background:#fff1f0; font-size:24px; font-weight:800; }}
+    h1 {{ margin:0; font-size:23px; }}
+    p {{ margin:11px 0 20px; color:#627d98; font-size:14px; line-height:1.65; }}
+    button {{ width:100%; min-height:44px; border:0; border-radius:12px; color:#fff; background:#1677ff; font:inherit; font-weight:650; cursor:pointer; }}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="icon" aria-hidden="true">!</div>
+    <h1>登录暂时不可用</h1>
+    <p>{safe_message}</p>
+    <button type="button" onclick="location.reload()">重新尝试</button>
+  </main>
+</body>
+</html>""".encode("utf-8")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1130,6 +1724,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
+            "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'none'",
+        )
         self.end_headers()
         self.wfile.write(payload)
 
@@ -1165,30 +1767,54 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"status": "authenticated", "message": "登录成功，成绩监控已恢复。"})
             elif not self.watcher._token_is_valid(token):
                 self._json(HTTPStatus.GONE, {"status": "expired", "message": "登录链接已失效。"})
+            elif stage == "qr_expired":
+                self._json(HTTPStatus.OK, {"status": "expired", "message": runtime.get("message", "本次二维码已失效，请刷新页面。")})
+            elif stage == "fallback_webvpn":
+                self._json(HTTPStatus.OK, {"status": "fallback_webvpn", "message": runtime.get("message", "已切换 WebVPN，请刷新页面。")})
+            elif stage in {"fatal_pending_email", "fatal_stopped"}:
+                self._json(HTTPStatus.OK, {"status": "error", "message": "登录自动恢复失败，服务已发送异常通知并停止。"})
             elif stage in {"qr_failed", "qr_internal_error", "jwxt_session_failed", "login_handler_error"}:
                 self._json(HTTPStatus.OK, {"status": "error", "message": runtime.get("message", "登录失败，请刷新重试。")})
             else:
                 self._json(HTTPStatus.OK, {"status": "pending", "message": runtime.get("message", "等待微信扫码确认…")})
             return
         if token and path == f"/login/{token}":
-            if not USE_QR_LOGIN:
+            if not self.watcher.use_qr_login:
                 self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
                 return
             if not self.watcher._token_is_valid(token):
                 self._send(HTTPStatus.GONE, "text/plain; charset=utf-8", "链接已失效，请等待新的邮件。".encode("utf-8"))
                 return
             try:
-                flow = self.watcher.start_qr(token)
+                try:
+                    flow = self.watcher.start_qr(token)
+                except (WatcherError, requests.RequestException) as error:
+                    if not self.watcher.handle_qr_failure(error):
+                        raise
+                    try:
+                        flow = self.watcher.start_qr(token)
+                    except (WatcherError, requests.RequestException) as fallback_error:
+                        self.watcher.handle_qr_failure(fallback_error)
+                        raise
                 self.watcher.begin_link_login(token)
-                self._send(HTTPStatus.OK, "text/html; charset=utf-8", render_qr_login_page(token, flow["qr_content"]))
+                self._send(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    render_qr_login_page(token, flow["qr_content"], int(flow["expires_in"])),
+                )
             except (WatcherError, requests.RequestException):
-                self._send(HTTPStatus.BAD_GATEWAY, "text/plain; charset=utf-8", "无法启动统一认证，请稍后重试。".encode("utf-8"))
+                self._send(
+                    HTTPStatus.BAD_GATEWAY,
+                    "text/html; charset=utf-8",
+                    render_login_failure_page("无法连接学校统一认证。系统已尝试切换访问方式；请稍后重新打开本页面。"),
+                )
             except Exception as exc:
                 self.watcher._set_runtime_status(
                     "login_handler_error",
                     "登录链接处理发生程序异常",
                     {"error_type": type(exc).__name__},
                 )
+                self.watcher.notify_exception("登录页面处理", exc)
                 self._send(HTTPStatus.INTERNAL_SERVER_ERROR, "text/plain; charset=utf-8", "登录处理发生内部错误，请检查服务状态。".encode("utf-8"))
             return
         self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
@@ -1217,16 +1843,30 @@ def seconds_until_query_window(now: Optional[datetime] = None) -> float:
 
 
 def scheduler(watcher: GradeWatcher) -> None:
-    while True:
+    while not watcher.stop_event.is_set():
+        if watcher.fatal_error:
+            watcher.process_fatal_notification()
+            watcher.stop_event.wait(30)
+            continue
+        watcher.process_email_outbox()
         wait_seconds = seconds_until_query_window()
         if wait_seconds > 0:
-            time.sleep(wait_seconds)
+            watcher.stop_event.wait(min(wait_seconds, 60))
             continue
         try:
             watcher.check_grades()
-        except Exception:
-            pass
-        time.sleep(CHECK_INTERVAL_SECONDS)
+        except FatalWatcherError as exc:
+            watcher.request_fatal_stop(str(exc), {"error_type": type(exc).__name__})
+        except Exception as exc:
+            try:
+                watcher.notify_exception("成绩调度器", exc)
+            except Exception:
+                watcher._set_runtime_status(
+                    "exception_notification_failed",
+                    "调度器发生异常，且异常通知邮件暂时无法入队",
+                    {"error_type": type(exc).__name__},
+                )
+        watcher.stop_event.wait(CHECK_INTERVAL_SECONDS)
 
 
 def validate_configuration() -> None:
@@ -1281,16 +1921,32 @@ def main() -> None:
     apply_runtime_arguments(parse_arguments())
     validate_configuration()
     watcher = GradeWatcher()
-    watcher.ensure_logged_in(force_check=True, resend_link=True)
-    threading.Thread(target=scheduler, args=(watcher,), name="grade-scheduler", daemon=True).start()
+    if watcher.fatal_error:
+        watcher.process_fatal_notification()
+    else:
+        watcher.process_email_outbox()
+        watcher.ensure_logged_in(force_check=True, resend_link=True)
     httpd = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
     httpd.watcher = watcher  # type: ignore[attr-defined]
-    httpd.serve_forever()
+    watcher.stop_callback = httpd.shutdown
+    threading.Thread(target=scheduler, args=(watcher,), name="grade-scheduler", daemon=True).start()
+    if watcher.stop_event.is_set():
+        httpd.server_close()
+        raise FatalWatcherError(watcher.fatal_error or "服务已停止")
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+    if watcher.fatal_error:
+        raise FatalWatcherError(watcher.fatal_error)
 
 
 if __name__ == "__main__":
     try:
         main()
+    except FatalWatcherError as exc:
+        print(f"Fatal error: {exc}")
+        raise SystemExit(1)
     except WatcherError as exc:
         print(f"Configuration error: {exc}")
         raise SystemExit(2)
