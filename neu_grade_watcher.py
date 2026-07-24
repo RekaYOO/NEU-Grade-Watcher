@@ -45,7 +45,7 @@ from requests.cookies import create_cookie
 
 
 # ============================== 用户配置 ==============================
-PUBLIC_BASE_URL = "https://grades.example.com"
+PUBLIC_BASE_URL = ""
 BIND_PORT = 5559
 CHECK_INTERVAL_SECONDS = 15 * 60
 USE_WEBVPN = True
@@ -67,7 +67,7 @@ SMTP_PASSWORD_ENV = "NEU_WATCHER_SMTP_PASSWORD"
 USERNAME_ENV = "NEU_WATCHER_USERNAME"
 PASSWORD_ENV = "NEU_WATCHER_PASSWORD"
 REQUEST_TIMEOUT_SECONDS = 15
-QR_FLOW_TTL_SECONDS = 3 * 60
+QR_FLOW_TTL_SECONDS = 5 * 60
 EXCEPTION_EMAIL_COOLDOWN_SECONDS = 6 * 60 * 60
 DATA_DIR = Path(__file__).resolve().parent / "data"
 QUERY_TIME_RANGE = (9, 21)
@@ -621,7 +621,81 @@ class GradeWatcher:
         self._flush_email_outbox()
         self._remove_email(message_id)
 
-    def _issue_login_link(self, reason: str, resend: bool = False) -> None:
+    @staticmethod
+    def _has_public_login_page() -> bool:
+        return bool(PUBLIC_BASE_URL.strip())
+
+    def _email_direct_qr_login(self, reason: str) -> bool:
+        token = secrets.token_urlsafe(32)
+        self.state["login_link"] = {
+            "token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            "token_enc": encrypt_bytes(token.encode("utf-8")),
+            "reason": reason,
+            "issued_at": iso_now(),
+        }
+        self.state["awaiting_login"] = True
+        self._save_state()
+
+        try:
+            flow = self.start_qr(token)
+            with self._lock:
+                flow_uuid = str((self._qr_flow or {}).get("uuid", ""))
+            send_email(
+                "[NEU 成绩监控] 请在五分钟内确认登录",
+                "成绩监控无法访问教务系统。\n\n"
+                "请在五分钟内使用装有 NEU Pass 的手机打开下面的统一认证链接并确认登录：\n"
+                f"{flow['qr_content']}\n\n"
+                "该链接对应本次一次性二维码，五分钟后自动失效。"
+                "如果未能及时完成，请等待下一个成绩检查间隔，届时会收到新的登录邮件。",
+            )
+        except Exception as exc:
+            self._qr_flow = None
+            self._invalidate_login_link()
+            self._set_runtime_status(
+                "login_qr_email_failed",
+                "一次性登录链接生成或发送失败，将在下一个检查间隔重试",
+                {"error_type": type(exc).__name__},
+            )
+            return False
+
+        self._set_runtime_status(
+            "awaiting_email_qr",
+            "一次性登录邮件已发送，五分钟内等待 NEU Pass 确认",
+        )
+        deadline = time.time() + min(int(flow.get("expires_in", QR_FLOW_TTL_SECONDS)), 5 * 60)
+        while time.time() < deadline and not self.stop_event.is_set():
+            try:
+                status = self.qr_status(
+                    token,
+                    expected_uuid=flow_uuid,
+                    trigger_sync=False,
+                ).get("status")
+            except (WatcherError, requests.RequestException) as exc:
+                self._set_runtime_status(
+                    "qr_poll_retry",
+                    "统一认证状态查询暂时失败，三秒后重试",
+                    {"error_type": type(exc).__name__},
+                )
+                self.stop_event.wait(3)
+                continue
+            if status == "authenticated":
+                return True
+            if status in {"expired", "error", "fallback_webvpn", "superseded"}:
+                break
+            self.stop_event.wait(3)
+
+        self._qr_flow = None
+        self._invalidate_login_link()
+        self._set_runtime_status(
+            "email_qr_expired",
+            "本次登录二维码已失效，将在下一个检查间隔重新发送",
+        )
+        return False
+
+    def _issue_login_link(self, reason: str, resend: bool = False) -> bool:
+        if not self._has_public_login_page():
+            return self._email_direct_qr_login(reason)
+
         if self._valid_login_link():
             token = self._stored_login_token()
             if token is not None:
@@ -630,7 +704,7 @@ class GradeWatcher:
                     self._save_state()
                 if resend:
                     self._send_login_link_email(token)
-                return
+                return False
 
             # 旧版本只保存了哈希，无法恢复原始链接；迁移时生成一个可重发的新链接。
             self.state["login_link"] = None
@@ -645,6 +719,7 @@ class GradeWatcher:
         self.state["awaiting_login"] = True
         self._save_state()
         self._send_login_link_email(token)
+        return False
 
     def _token_is_valid(self, token: str) -> bool:
         if not self._valid_login_link():
@@ -804,21 +879,23 @@ class GradeWatcher:
         self.state["password_failure_notified"] = True
         self._save_state()
 
-    def _activate_qr_fallback(self, error: WatcherError) -> None:
+    def _activate_qr_fallback(self, error: WatcherError) -> bool:
         self.use_qr_login = True
         self._clear_session()
         self.state["password_failure_notified"] = True
         self.state["fallback_reason"] = type(error).__name__
         self._save_state()
-        self._issue_login_link(f"账密登录无法继续：{error}", resend=True)
-        self._set_runtime_status(
-            "fallback_qr",
-            "账密登录无法继续，已自动切换为二维码登录",
-            {
-                "reason": type(error).__name__,
-                "access_mode": "webvpn" if self.use_webvpn else "direct",
-            },
-        )
+        authenticated = self._issue_login_link(f"账密登录无法继续：{error}", resend=True)
+        if not authenticated:
+            self._set_runtime_status(
+                "fallback_qr",
+                "账密登录无法继续，已自动切换为二维码登录",
+                {
+                    "reason": type(error).__name__,
+                    "access_mode": "webvpn" if self.use_webvpn else "direct",
+                },
+            )
+        return authenticated
 
     def _switch_to_webvpn_qr(self, error: Exception) -> None:
         self.use_webvpn = True
@@ -827,11 +904,11 @@ class GradeWatcher:
         self.state["fallback_reason"] = type(error).__name__
         self._save_state()
         token = self._stored_login_token()
-        if token:
+        if token and self._has_public_login_page():
             self._send_login_link_email(token)
         self._set_runtime_status(
             "fallback_webvpn",
-            "直连二维码登录未能建立会话，已切换 WebVPN；请重新打开邮件链接或刷新页面",
+            "直连二维码登录未能建立会话，已切换 WebVPN；将在下一周期重新认证",
             {"reason": type(error).__name__},
         )
 
@@ -931,7 +1008,12 @@ class GradeWatcher:
         self._link_login_thread = threading.Thread(target=wait_for_completion, name="webvpn-link-login", daemon=True)
         self._link_login_thread.start()
 
-    def qr_status(self, token: str, expected_uuid: Optional[str] = None) -> Dict[str, Any]:
+    def qr_status(
+        self,
+        token: str,
+        expected_uuid: Optional[str] = None,
+        trigger_sync: bool = True,
+    ) -> Dict[str, Any]:
         with self._lock:
             if not self._token_is_valid(token):
                 return {"status": "expired", "message": "登录链接已失效"}
@@ -944,7 +1026,7 @@ class GradeWatcher:
                 self._qr_flow = None
                 self._set_runtime_status(
                     "qr_expired",
-                    "本次二维码已超过三分钟，请刷新页面重新生成",
+                    "本次二维码已超过五分钟，请刷新页面重新生成",
                 )
                 return {"status": "expired", "message": "本次二维码已失效，请刷新页面重新生成"}
 
@@ -1020,11 +1102,12 @@ class GradeWatcher:
                     **diagnostics,
                 },
             )
-            threading.Thread(
-                target=self.check_grades,
-                name="initial-grade-sync",
-                daemon=True,
-            ).start()
+            if trigger_sync:
+                threading.Thread(
+                    target=self.check_grades,
+                    name="initial-grade-sync",
+                    daemon=True,
+                ).start()
             return {"status": "authenticated", "user_name": user.get("user_name", ""), "user_id": user.get("user_id", "")}
 
     def _sync_castgc_to_webvpn(self) -> Dict[str, Any]:
@@ -1064,7 +1147,16 @@ class GradeWatcher:
             if handle_session_expiry:
                 self._clear_session()
                 if self.use_qr_login:
-                    self._issue_login_link("查询期间登录失效")
+                    if self._issue_login_link("查询期间登录失效"):
+                        return self._request_jwxt(
+                            method,
+                            url,
+                            handle_session_expiry=False,
+                            use_ajax_headers=use_ajax_headers,
+                            headers=headers,
+                            timeout=timeout,
+                            **kwargs,
+                        )
                 else:
                     self._set_runtime_status("session_expired", "教务会话已失效，准备自动使用账密重新登录")
             raise SessionExpiredError("JWXT session expired")
@@ -1123,7 +1215,13 @@ class GradeWatcher:
 
     def ensure_logged_in(self, force_check: bool = False, resend_link: bool = False) -> bool:
         with self._lock:
-            if self.use_qr_login and not force_check and self.state.get("awaiting_login") and self._valid_login_link():
+            if (
+                self.use_qr_login
+                and self._has_public_login_page()
+                and not force_check
+                and self.state.get("awaiting_login")
+                and self._valid_login_link()
+            ):
                 return False
             user = self._current_user()
             if user:
@@ -1144,9 +1242,10 @@ class GradeWatcher:
                 return True
             self._clear_session()
             if self.use_qr_login:
-                self._issue_login_link("会话失效", resend=resend_link)
-                self._set_runtime_status("awaiting_login", "教务会话无效，等待用户打开邮件中的登录恢复链接")
-                return False
+                authenticated = self._issue_login_link("会话失效", resend=resend_link)
+                if not authenticated:
+                    self._set_runtime_status("awaiting_login", "教务会话无效，等待下一次登录恢复")
+                return authenticated
 
             try:
                 user = self._password_login()
@@ -1163,8 +1262,7 @@ class GradeWatcher:
                 )
                 return True
             except (CredentialRejectedError, SMSVerificationRequiredError) as exc:
-                self._activate_qr_fallback(exc)
-                return False
+                return self._activate_qr_fallback(exc)
             except (WatcherError, requests.RequestException) as exc:
                 error = exc if isinstance(exc, WatcherError) else WatcherError(f"自动登录网络请求失败：{type(exc).__name__}")
                 self._notify_password_login_failure(error)
@@ -1246,6 +1344,43 @@ class GradeWatcher:
         visit(root)
         return sorted(pending.values(), key=lambda item: (item["term"], item["course_id"]))
 
+    @staticmethod
+    def _exclude_scored_courses(
+        pending: List[Dict[str, str]],
+        courses: List[Course],
+    ) -> List[Dict[str, str]]:
+        """Use the authoritative score response to remove stale plan entries.
+
+        The training-plan endpoint can keep a newly graded course at status 03
+        for a while. Match within the same term so that a completed historical
+        attempt does not hide a genuinely pending retake.
+        """
+        scored = [course for course in courses if str(course.score).strip()]
+
+        def normalize(value: Any) -> str:
+            return re.sub(r"\s+", "", str(value or "")).casefold()
+
+        def is_same_attempt(item: Dict[str, str], course: Course) -> bool:
+            pending_id = normalize(item.get("course_id"))
+            pending_name = normalize(item.get("name"))
+            pending_term = normalize(item.get("term"))
+            score_id = normalize(course.course_id)
+            score_name = normalize(course.name)
+            score_term = normalize(course.term)
+
+            same_course = (
+                bool(pending_id and score_id and pending_id == score_id)
+                or bool(pending_name and score_name and pending_name == score_name)
+            )
+            same_term = not pending_term or not score_term or pending_term == score_term
+            return same_course and same_term
+
+        return [
+            item
+            for item in pending
+            if not any(is_same_attempt(item, course) for course in scored)
+        ]
+
     def check_grades(self) -> None:
         with self._lock:
             if not self.ensure_logged_in():
@@ -1283,6 +1418,9 @@ class GradeWatcher:
                 pending = list(previous.get("pending_courses", []))
                 pending_warning = type(exc).__name__
                 self.notify_exception("培养计划同步", exc)
+
+            # 培养计划状态存在同步延迟，以本轮成绩接口为准去掉已经出分的课程。
+            pending = self._exclude_scored_courses(pending, courses)
 
             old_courses = {item["key"]: item for item in previous.get("courses", [])}
             new_courses = {course.key: {"key": course.key, **asdict(course)} for course in courses}
@@ -1871,10 +2009,10 @@ def scheduler(watcher: GradeWatcher) -> None:
 
 def validate_configuration() -> None:
     placeholders = {"https://grades.example.com", "smtp.example.com", "watcher@example.com", "recipient@example.com"}
-    values = {PUBLIC_BASE_URL, SMTP_CONFIG["host"], SMTP_CONFIG["username"], SMTP_CONFIG["from"], SMTP_CONFIG["to"]}
+    values = {SMTP_CONFIG["host"], SMTP_CONFIG["username"], SMTP_CONFIG["from"], SMTP_CONFIG["to"]}
     if values & placeholders:
         raise WatcherError("请先填写脚本顶部的用户配置")
-    if urlparse(PUBLIC_BASE_URL).scheme != "https":
+    if PUBLIC_BASE_URL and urlparse(PUBLIC_BASE_URL).scheme != "https":
         raise WatcherError("PUBLIC_BASE_URL 必须使用 HTTPS")
     if not isinstance(USE_WEBVPN, bool):
         raise WatcherError("USE_WEBVPN 必须填写 True 或 False")
@@ -1884,8 +2022,8 @@ def validate_configuration() -> None:
         get_academic_credentials()
     if not 1 <= BIND_PORT <= 65535:
         raise WatcherError("启动端口必须在 1 到 65535 之间")
-    if CHECK_INTERVAL_SECONDS < 60:
-        raise WatcherError("成绩检查间隔至少为 60 秒")
+    if CHECK_INTERVAL_SECONDS < 5 * 60:
+        raise WatcherError("成绩检查间隔至少为 300 秒（五分钟）")
     start_hour, end_hour = QUERY_TIME_RANGE
     if not (0 <= start_hour < end_hour <= 24):
         raise WatcherError("内部查询时间范围必须满足 0 <= 开始小时 < 结束小时 <= 24")
@@ -1912,8 +2050,8 @@ def apply_runtime_arguments(arguments: argparse.Namespace) -> None:
     global CHECK_INTERVAL_SECONDS
     if arguments.check_interval_seconds is None:
         return
-    if arguments.check_interval_seconds < 60:
-        raise WatcherError("成绩检查间隔至少为 60 秒")
+    if arguments.check_interval_seconds < 5 * 60:
+        raise WatcherError("成绩检查间隔至少为 300 秒（五分钟）")
     CHECK_INTERVAL_SECONDS = arguments.check_interval_seconds
 
 
